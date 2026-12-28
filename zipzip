@@ -1,0 +1,498 @@
+
+# ============================================================
+# フォルダ一括圧縮スクリプト
+#
+# ・圧縮形式：7z
+# ・圧縮レベル：5
+# ・暗号化：AES-256
+# ・ファイル名暗号化：有効
+# ・パスワード：共通パスワードを1回入力
+# ・圧縮後に整合性テストを実施
+# ・元フォルダは削除しない
+# ・出力先：圧縮対象フォルダと同じ階層（親フォルダ）
+# ============================================================
+
+
+# ------------------------------------------------------------
+# 1. 7-Zipの実行ファイルを検出
+# ------------------------------------------------------------
+
+function Get-7ZipPath {
+
+    $paths = @(
+        "$env:ProgramFiles\7-Zip\7z.exe",
+        "${env:ProgramFiles(x86)}\7-Zip\7z.exe"
+    )
+
+    foreach ($path in $paths) {
+
+        if (
+            -not [string]::IsNullOrWhiteSpace($path) -and
+            (Test-Path -LiteralPath $path -PathType Leaf)
+        ) {
+            return $path
+        }
+    }
+
+    $command = Get-Command "7z.exe" -ErrorAction SilentlyContinue
+
+    if ($null -ne $command) {
+        return $command.Source
+    }
+
+    throw "7-Zipが見つかりません。7-Zipをインストールしてください。"
+}
+
+
+# ------------------------------------------------------------
+# 2. 圧縮対象フォルダの登録
+# ------------------------------------------------------------
+
+function Get-FolderPaths {
+
+    Write-Host ""
+    Write-Host "========================================"
+    Write-Host " 圧縮対象フォルダの登録"
+    Write-Host "========================================"
+
+    $countInput = Read-Host "圧縮するフォルダ数を入力してください"
+
+    $folderCount = 0
+
+    if (
+        -not [int]::TryParse($countInput, [ref]$folderCount) -or
+        $folderCount -le 0
+    ) {
+        throw "フォルダ数は1以上の整数で入力してください。"
+    }
+
+    $folders = New-Object System.Collections.ArrayList
+
+    for ($i = 1; $i -le $folderCount; $i++) {
+
+        while ($true) {
+
+            Write-Host ""
+            $path = Read-Host "[$i/$folderCount] 圧縮するフォルダのパスを入力してください"
+
+            if ([string]::IsNullOrWhiteSpace($path)) {
+                Write-Host "フォルダパスが入力されていません。再入力してください。" -ForegroundColor Yellow
+                continue
+            }
+
+            # パスの前後にある引用符を除去
+            $path = $path.Trim().Trim('"').Trim("'")
+
+            if ([string]::IsNullOrWhiteSpace($path)) {
+                Write-Host "フォルダパスが空です。再入力してください。" -ForegroundColor Yellow
+                continue
+            }
+
+            if (-not (Test-Path -LiteralPath $path -PathType Container)) {
+                Write-Host "指定されたフォルダが存在しません。再入力してください。" -ForegroundColor Yellow
+                continue
+            }
+
+            try {
+                $fullPath = (Resolve-Path -LiteralPath $path -ErrorAction Stop).ProviderPath
+            }
+            catch {
+                Write-Host "フォルダパスを解決できませんでした。再入力してください。" -ForegroundColor Yellow
+                continue
+            }
+
+            if ($folders -contains $fullPath) {
+                Write-Host "同じフォルダが既に登録されています。別のフォルダを指定してください。" -ForegroundColor Yellow
+                continue
+            }
+
+            [void]$folders.Add($fullPath)
+
+            Write-Host "登録しました：$fullPath" -ForegroundColor Green
+
+            break
+        }
+    }
+
+    return ,$folders
+}
+
+
+# ------------------------------------------------------------
+# 3. パスワードの取得
+# ------------------------------------------------------------
+
+function Get-Password {
+
+    Write-Host ""
+    Write-Host "========================================"
+    Write-Host " 圧縮パスワードの設定"
+    Write-Host "========================================"
+
+    $securePassword = Read-Host "共通パスワードを入力してください" -AsSecureString
+
+    if ($securePassword.Length -eq 0) {
+        throw "パスワードが入力されていません。"
+    }
+
+    $bstr = [IntPtr]::Zero
+
+    try {
+        $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($securePassword)
+
+        $password = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr)
+
+        return $password
+    }
+    finally {
+        if ($bstr -ne [IntPtr]::Zero) {
+            [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr)
+        }
+
+        $securePassword.Dispose()
+    }
+}
+
+
+# ------------------------------------------------------------
+# 4. コマンドライン引数のエスケープ
+# ------------------------------------------------------------
+
+function Quote-Argument {
+
+    param(
+        [string]$Argument
+    )
+
+    $builder = New-Object System.Text.StringBuilder
+
+    [void]$builder.Append('"')
+
+    $slashes = 0
+
+    foreach ($char in $Argument.ToCharArray()) {
+
+        if ($char -eq '\') {
+            $slashes++
+        }
+        elseif ($char -eq '"') {
+
+            [void]$builder.Append(('\' * ($slashes * 2 + 1)))
+            [void]$builder.Append('"')
+
+            $slashes = 0
+        }
+        else {
+
+            if ($slashes -gt 0) {
+                [void]$builder.Append(('\' * $slashes))
+                $slashes = 0
+            }
+
+            [void]$builder.Append($char)
+        }
+    }
+
+    if ($slashes -gt 0) {
+        [void]$builder.Append(('\' * ($slashes * 2)))
+    }
+
+    [void]$builder.Append('"')
+
+    return $builder.ToString()
+}
+
+
+# ------------------------------------------------------------
+# 5. 7-Zipの実行
+# ------------------------------------------------------------
+
+function Invoke-7Zip {
+
+    param(
+        [string]$SevenZipPath,
+        [string[]]$Arguments
+    )
+
+    $processInfo = New-Object System.Diagnostics.ProcessStartInfo
+
+    $processInfo.FileName = $SevenZipPath
+
+    $quotedArguments = foreach ($argument in $Arguments) {
+        Quote-Argument -Argument $argument
+    }
+
+    $processInfo.Arguments = $quotedArguments -join " "
+
+    $processInfo.UseShellExecute = $false
+    $processInfo.CreateNoWindow = $true
+    $processInfo.RedirectStandardOutput = $true
+    $processInfo.RedirectStandardError = $true
+
+    $process = New-Object System.Diagnostics.Process
+
+    $process.StartInfo = $processInfo
+
+    try {
+
+        if (-not $process.Start()) {
+            throw "7-Zipのプロセスを開始できませんでした。"
+        }
+
+        # 標準出力と標準エラーを並行して読み込む
+        $stdoutTask = $process.StandardOutput.ReadToEndAsync()
+        $stderrTask = $process.StandardError.ReadToEndAsync()
+
+        $process.WaitForExit()
+
+        $stdout = $stdoutTask.Result
+        $stderr = $stderrTask.Result
+
+        return [PSCustomObject]@{
+            ExitCode = $process.ExitCode
+            StdOut   = $stdout
+            StdErr   = $stderr
+        }
+    }
+    finally {
+        $process.Dispose()
+    }
+}
+
+
+# ------------------------------------------------------------
+# 6. フォルダの圧縮と整合性テスト
+# ------------------------------------------------------------
+
+function Compress-Folder {
+
+    param(
+        [string]$Folder,
+        [string]$SevenZipPath,
+        [string]$Password
+    )
+
+    $folderName = Split-Path -Path $Folder -Leaf
+
+    # 圧縮対象フォルダの親フォルダを出力先にする
+    $parentDirectory = Split-Path -Path $Folder -Parent
+
+    $timestamp = Get-Date -Format "yyyyMMdd_HHmmss"
+
+    $archiveName = "${folderName}_${timestamp}.7z"
+
+    $archivePath = Join-Path -Path $parentDirectory -ChildPath $archiveName
+
+    # 同名ファイルが存在する場合は連番を付ける
+    $number = 1
+
+    while (Test-Path -LiteralPath $archivePath) {
+
+        $archiveName = "${folderName}_${timestamp}_${number}.7z"
+
+        $archivePath = Join-Path -Path $parentDirectory -ChildPath $archiveName
+
+        $number++
+    }
+
+    Write-Host ""
+    Write-Host "----------------------------------------"
+    Write-Host "圧縮対象：$Folder"
+    Write-Host "出力先　：$archivePath"
+    Write-Host "----------------------------------------"
+
+    try {
+
+        # 7-Zipの圧縮処理
+        $compressArguments = @(
+            "a"
+            "-t7z"
+            "-mx=5"
+            "-mhe=on"
+            "-p$Password"
+            $archivePath
+            $Folder
+        )
+
+        $compressResult = Invoke-7Zip `
+            -SevenZipPath $SevenZipPath `
+            -Arguments $compressArguments
+
+        if ($compressResult.ExitCode -ne 0) {
+
+            if (-not [string]::IsNullOrWhiteSpace($compressResult.StdErr)) {
+                Write-Host $compressResult.StdErr -ForegroundColor Red
+            }
+
+            if (-not [string]::IsNullOrWhiteSpace($compressResult.StdOut)) {
+                Write-Host $compressResult.StdOut -ForegroundColor Red
+            }
+
+            throw "圧縮処理に失敗しました。終了コード：$($compressResult.ExitCode)"
+        }
+
+        # 圧縮ファイルの整合性テスト
+        Write-Host "整合性テストを実施しています..."
+
+        $testArguments = @(
+            "t"
+            "-p$Password"
+            $archivePath
+        )
+
+        $testResult = Invoke-7Zip `
+            -SevenZipPath $SevenZipPath `
+            -Arguments $testArguments
+
+        if ($testResult.ExitCode -ne 0) {
+
+            if (-not [string]::IsNullOrWhiteSpace($testResult.StdErr)) {
+                Write-Host $testResult.StdErr -ForegroundColor Red
+            }
+
+            if (-not [string]::IsNullOrWhiteSpace($testResult.StdOut)) {
+                Write-Host $testResult.StdOut -ForegroundColor Red
+            }
+
+            throw "整合性テストに失敗しました。終了コード：$($testResult.ExitCode)"
+        }
+
+        Write-Host "圧縮・整合性テストが成功しました。" -ForegroundColor Green
+
+        return [PSCustomObject]@{
+            Folder  = $Folder
+            Archive = $archivePath
+            Status  = "成功"
+            Detail  = "圧縮・整合性テスト完了"
+        }
+    }
+    catch {
+
+        # 今回作成した不完全な圧縮ファイルを削除
+        if (Test-Path -LiteralPath $archivePath -PathType Leaf) {
+
+            Remove-Item -LiteralPath $archivePath -Force -ErrorAction SilentlyContinue
+        }
+
+        Write-Host "エラー：$($_.Exception.Message)" -ForegroundColor Red
+
+        return [PSCustomObject]@{
+            Folder  = $Folder
+            Archive = $archivePath
+            Status  = "失敗"
+            Detail  = $_.Exception.Message
+        }
+    }
+}
+
+
+# ------------------------------------------------------------
+# 7. 処理結果の表示
+# ------------------------------------------------------------
+
+function Show-Results {
+
+    param(
+        [array]$Results
+    )
+
+    Write-Host ""
+    Write-Host "========================================"
+    Write-Host " 処理結果"
+    Write-Host "========================================"
+
+    foreach ($result in $Results) {
+
+        if ($result.Status -eq "成功") {
+
+            Write-Host "[成功] $($result.Folder)" -ForegroundColor Green
+            Write-Host "       $($result.Archive)"
+        }
+        else {
+
+            Write-Host "[失敗] $($result.Folder)" -ForegroundColor Red
+            Write-Host "       $($result.Detail)"
+        }
+
+        Write-Host ""
+    }
+
+    $successCount = @(
+        $Results | Where-Object { $_.Status -eq "成功" }
+    ).Count
+
+    $failureCount = @(
+        $Results | Where-Object { $_.Status -eq "失敗" }
+    ).Count
+
+    Write-Host "----------------------------------------"
+    Write-Host "成功：$successCount 件" -ForegroundColor Green
+    Write-Host "失敗：$failureCount 件" -ForegroundColor Red
+    Write-Host "----------------------------------------"
+}
+
+
+# ------------------------------------------------------------
+# 8. メイン処理
+# ------------------------------------------------------------
+
+function Main {
+
+    Write-Host ""
+    Write-Host "========================================"
+    Write-Host " フォルダ一括圧縮ツール"
+    Write-Host "========================================"
+
+    try {
+
+        # 7-Zipの検出
+        $sevenZipPath = Get-7ZipPath
+
+        Write-Host "7-Zip：$sevenZipPath" -ForegroundColor Green
+
+        # 圧縮対象フォルダの登録
+        $folders = Get-FolderPaths
+
+        # パスワードの取得
+        $password = Get-Password
+
+        Write-Host ""
+        Write-Host "圧縮処理を開始します。" -ForegroundColor Cyan
+
+        $results = @()
+
+        foreach ($folder in $folders) {
+
+            $result = Compress-Folder `
+                -Folder $folder `
+                -SevenZipPath $sevenZipPath `
+                -Password $password
+
+            $results += $result
+        }
+
+        # 結果表示
+        Show-Results -Results $results
+    }
+    catch {
+
+        Write-Host ""
+        Write-Host "処理を中断しました。" -ForegroundColor Red
+        Write-Host $_.Exception.Message -ForegroundColor Red
+    }
+    finally {
+
+        # 変数への参照を解除
+        $password = $null
+
+        Write-Host ""
+        Read-Host "Enterキーを押すと終了します"
+    }
+}
+
+
+# ------------------------------------------------------------
+# 9. メイン処理の実行
+# ------------------------------------------------------------
+
+Main
